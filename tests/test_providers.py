@@ -1,5 +1,6 @@
 """Tests for the providers module, specifically the dynamic batch sizing."""
 
+from configparser import NoOptionError
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -8,10 +9,14 @@ from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import HTTPError, Timeout
 
 from mxops.common.providers import (
+    MyProxyNetworkProvider,
     _is_retryable_error,
     get_account_storage_with_fallback,
+    is_set_state_no_generate_enabled,
     set_state_with_batching,
+    set_states_batched,
 )
+from mxops.errors import InvalidConfigValue
 
 
 class TestIsRetryableError:
@@ -417,6 +422,7 @@ class TestSetStateWithBatching:
             config_instance.get.side_effect = lambda key: {
                 "SET_STATE_BATCH_SIZE": "100",
                 "API_RATE_LIMIT": "100",
+                "SET_STATE_NO_GENERATE": "false",
             }.get(key)
             mock.get_config.return_value = config_instance
             yield mock
@@ -794,6 +800,7 @@ class TestSetStateWithBatching:
                 "STORAGE_ITERATION_BATCH_SIZE": "10",
                 "SET_STATE_BATCH_SIZE": "200",
                 "API_RATE_LIMIT": "100",
+                "SET_STATE_NO_GENERATE": "false",
             }.get(key)
             mock.get_config.return_value = config_instance
             pairs = {f"key{i:04d}".encode().hex(): "00" for i in range(250)}
@@ -1136,6 +1143,7 @@ class TestSetStateWithBatchingBatchIncrease:
             config_instance.get.side_effect = lambda key: {
                 "SET_STATE_BATCH_SIZE": "100",
                 "API_RATE_LIMIT": "100",
+                "SET_STATE_NO_GENERATE": "false",
             }.get(key)
             mock.get_config.return_value = config_instance
             yield mock
@@ -1363,6 +1371,7 @@ class TestBatchSizeResetBetweenAccounts:
             config_instance.get.side_effect = lambda key: {
                 "STORAGE_ITERATION_BATCH_SIZE": "1000",
                 "API_RATE_LIMIT": "100",
+                "SET_STATE_NO_GENERATE": "false",
             }.get(key)
             mock.get_config.return_value = config_instance
             yield mock
@@ -1508,3 +1517,177 @@ class TestBatchSizeResetBetweenAccounts:
         assert len(result.entries) == 1
         # Account B used the full 200, not any reduced value
         assert mock_proxy.do_post_generic.call_args_list[-1][0][1]["numKeys"] == 200
+
+
+def _record_set_state_calls(mock_proxy: MagicMock) -> list[tuple[str, int, bool]]:
+    """List the (method, pairs in first state, no_generate) of each push."""
+    return [
+        (name, len(args[0][0].get("pairs", {})), kwargs.get("no_generate", False))
+        for name, args, kwargs in mock_proxy.mock_calls
+        if name in ("set_state", "set_state_overwrite")
+    ]
+
+
+class TestSetStateNoGenerate:
+    """SET_STATE_NO_GENERATE: only the last request of a push generates a block."""
+
+    @pytest.fixture
+    def mock_proxy(self):
+        return MagicMock()
+
+    @pytest.fixture
+    def config_values(self):
+        return {
+            "SET_STATE_BATCH_SIZE": "100",
+            "API_RATE_LIMIT": "100",
+            "SET_STATE_NO_GENERATE": "true",
+        }
+
+    @pytest.fixture
+    def mock_config(self, config_values):
+        with patch("mxops.common.providers.Config") as mock:
+            config_instance = MagicMock()
+            config_instance.get.side_effect = config_values.get
+            mock.get_config.return_value = config_instance
+            yield mock
+
+    @staticmethod
+    def make_state(address: str, pairs_count: int) -> dict:
+        pairs = {
+            f"{address}{i:06d}".encode().hex(): "00" for i in range(pairs_count)
+        }
+        return {"address": address, "pairs": pairs}
+
+    @pytest.mark.parametrize(
+        "raw,expected", [("true", True), ("false", False), (" On ", True), ("", False)]
+    )
+    def test_setting_parsing(self, config_values, mock_config, raw, expected):
+        config_values["SET_STATE_NO_GENERATE"] = raw
+        assert is_set_state_no_generate_enabled() is expected
+
+    def test_setting_off_when_missing(self, mock_config):
+        mock_config.get_config.return_value.get.side_effect = NoOptionError(
+            "SET_STATE_NO_GENERATE", "CHAIN_SIMULATOR"
+        )
+        assert is_set_state_no_generate_enabled() is False
+
+    def test_setting_rejects_invalid_value(self, config_values, mock_config):
+        config_values["SET_STATE_NO_GENERATE"] = "ture"
+        with pytest.raises(InvalidConfigValue, match="SET_STATE_NO_GENERATE"):
+            is_set_state_no_generate_enabled()
+
+    def test_proxy_passes_query_parameter(self):
+        proxy = MyProxyNetworkProvider()
+        with patch.object(MyProxyNetworkProvider, "do_post_generic") as post:
+            proxy.set_state([{}], no_generate=True)
+            proxy.set_state_overwrite([{}], no_generate=True)
+            proxy.set_state([{}])
+            proxy.set_state_overwrite([{}])
+        assert [c.args[0] for c in post.call_args_list] == [
+            "simulator/set-state?noGenerate=true",
+            "simulator/set-state-overwrite?noGenerate=true",
+            "simulator/set-state",
+            "simulator/set-state-overwrite",
+        ]
+
+    def test_batched_account_generates_on_last_request(self, mock_proxy, mock_config):
+        set_state_with_batching(
+            mock_proxy, self.make_state("a", 250), overwrite=True, request_delay=0
+        )
+        assert _record_set_state_calls(mock_proxy) == [
+            ("set_state_overwrite", 100, True),
+            ("set_state", 100, True),
+            ("set_state", 50, False),
+        ]
+
+    def test_batched_account_without_final_block(self, mock_proxy, mock_config):
+        set_state_with_batching(
+            mock_proxy,
+            self.make_state("a", 250),
+            request_delay=0,
+            generate_final_block=False,
+        )
+        assert [call[2] for call in _record_set_state_calls(mock_proxy)] == [
+            True,
+            True,
+            True,
+        ]
+
+    def test_single_request_account(self, mock_proxy, mock_config):
+        state = self.make_state("a", 10)
+        set_state_with_batching(mock_proxy, state, request_delay=0)
+        set_state_with_batching(
+            mock_proxy, state, request_delay=0, generate_final_block=False
+        )
+        assert _record_set_state_calls(mock_proxy) == [
+            ("set_state_overwrite", 10, False),
+            ("set_state_overwrite", 10, True),
+        ]
+
+    def test_last_request_known_after_batch_reduction(self, mock_proxy, mock_config):
+        """A timeout shrinks the batches: only the request that ends the
+        account generates a block."""
+        mock_proxy.set_state.side_effect = [Timeout("timeout"), None, None, None]
+        set_state_with_batching(
+            mock_proxy, self.make_state("a", 200), request_delay=0, min_batch_size=10
+        )
+        assert _record_set_state_calls(mock_proxy) == [
+            ("set_state_overwrite", 100, True),
+            ("set_state", 100, False),  # timed out
+            ("set_state", 50, True),
+            ("set_state", 50, False),
+        ]
+
+    def test_setting_off_never_passes_no_generate(
+        self, config_values, mock_proxy, mock_config
+    ):
+        config_values["SET_STATE_NO_GENERATE"] = "false"
+        set_state_with_batching(mock_proxy, self.make_state("a", 250), request_delay=0)
+        set_states_batched(
+            mock_proxy,
+            [self.make_state("b", 10), self.make_state("c", 10)],
+            request_delay=0,
+            target_payload_bytes=100,
+        )
+        for name, args, kwargs in mock_proxy.mock_calls:
+            assert kwargs == {}, name
+
+    def test_batched_push_of_small_accounts(self, mock_proxy, mock_config):
+        set_states_batched(
+            mock_proxy,
+            [self.make_state(name, 10) for name in "abc"],
+            request_delay=0,
+            target_payload_bytes=200,
+        )
+        assert _record_set_state_calls(mock_proxy) == [
+            ("set_state_overwrite", 10, True),
+            ("set_state", 10, True),
+            ("set_state", 10, False),
+        ]
+
+    def test_single_small_batch(self, mock_proxy, mock_config):
+        set_states_batched(mock_proxy, [self.make_state("a", 10)], request_delay=0)
+        assert _record_set_state_calls(mock_proxy) == [
+            ("set_state_overwrite", 10, False),
+        ]
+
+    def test_batched_push_with_large_accounts(self, mock_proxy, mock_config):
+        """Small accounts first, then the large ones: only the last request
+        of the last large account generates a block."""
+        set_states_batched(
+            mock_proxy,
+            [
+                self.make_state("a", 10),
+                self.make_state("b", 150),
+                self.make_state("c", 150),
+            ],
+            request_delay=0,
+            target_payload_bytes=1000,
+        )
+        assert _record_set_state_calls(mock_proxy) == [
+            ("set_state_overwrite", 10, True),
+            ("set_state", 100, True),
+            ("set_state", 50, True),
+            ("set_state", 100, True),
+            ("set_state", 50, False),
+        ]

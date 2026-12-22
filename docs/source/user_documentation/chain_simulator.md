@@ -68,13 +68,14 @@ rest of the scene relies on the simulator's own block production.
 ## Account cloning
 
 `AccountClone` and `AccountBatchClone` fetch storage from the source network,
-then push it to the chain simulator through `set-state` calls. Two options size
-these requests separately:
+then push it to the chain simulator through `set-state` calls. These options
+tune the requests:
 
 ```ini
 [CHAIN_SIMULATOR]
 STORAGE_ITERATION_BATCH_SIZE=5000
 SET_STATE_BATCH_SIZE=5000
+SET_STATE_NO_GENERATE=false
 ```
 
 - `STORAGE_ITERATION_BATCH_SIZE`: keys per `iterate-keys` request when fetching
@@ -86,3 +87,12 @@ SET_STATE_BATCH_SIZE=5000
   requests than a gateway (50,000 pairs in about 2 s), and fewer requests make
   large clones faster. Keep it at 50 or more: a push whose batch shrinks below
   50 pairs after timeouts gives up.
+- `SET_STATE_NO_GENERATE`: by default, the simulator generates a block after
+  each `set-state` request. With `true`, every request of a clone but the last
+  passes `noGenerate=true`: the simulator commits its state without a block,
+  and the last request generates the one block that makes the whole clone
+  visible before the next step runs. This saves one block per request, which
+  matters with an indexer or a notifier attached. It is off by default because
+  a clone then advances the chain by one block instead of one per request:
+  scenes that rely on the round, timestamp or epoch reached after a clone see
+  different values.

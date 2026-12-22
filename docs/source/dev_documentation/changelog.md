@@ -15,6 +15,7 @@
 - `PROXY_TIMEOUT` configuration parameter (default 10s, mainnet 30s, chain simulator 60s) to prevent read timeouts when fetching large contract storage
 - `AUTO_GENERATE_BLOCKS` chain simulator configuration parameter (default `true`) to control whether MxOps drives block production itself; set it to `false` when the simulator auto-generates blocks so MxOps behaves like on other networks
 - `SET_STATE_BATCH_SIZE` chain simulator configuration parameter (default 5000) to size the storage pairs of each `set-state` push separately from `STORAGE_ITERATION_BATCH_SIZE`, which keeps sizing the storage fetches
+- `SET_STATE_NO_GENERATE` chain simulator configuration parameter (default `false`): when enabled, account clones pass `noGenerate=true` on every `set-state` request but the last, so a clone generates one block instead of one per request
 - `SetConfigStep` to change a configuration option at runtime for the current network (process-only, never persisted), for example to toggle `AUTO_GENERATE_BLOCKS` mid-scene
 
 ### Changed

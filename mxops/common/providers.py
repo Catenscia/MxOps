@@ -53,15 +53,63 @@ def should_generate_blocks() -> bool:
         raw = config.get("AUTO_GENERATE_BLOCKS")
     except (NoOptionError, NoSectionError):
         return True
+    return _parse_bool_option("AUTO_GENERATE_BLOCKS", raw)
+
+
+def is_set_state_no_generate_enabled() -> bool:
+    """
+    Tell whether batched set-state pushes should skip block generation on all
+    but their last request (SET_STATE_NO_GENERATE, off when missing).
+
+    :return: whether intermediate set-state requests pass noGenerate=true
+    :rtype: bool
+    """
+    try:
+        raw = Config.get_config().get("SET_STATE_NO_GENERATE")
+    except (NoOptionError, NoSectionError):
+        return False
+    return _parse_bool_option("SET_STATE_NO_GENERATE", raw)
+
+
+def _parse_bool_option(option: str, raw: str) -> bool:
+    """
+    Parse a boolean-like config value.
+
+    :param option: name of the option, for the error message
+    :param raw: raw value read from the config
+    :return: parsed value
+    :raises InvalidConfigValue: if the value is not boolean-like
+    """
     normalized = raw.strip().lower()
     if normalized in ("true", "1", "yes", "on"):
         return True
     if normalized in ("false", "0", "no", "off", ""):
         return False
     raise InvalidConfigValue(
-        f"Invalid AUTO_GENERATE_BLOCKS value: {raw!r}. "
+        f"Invalid {option} value: {raw!r}. "
         "Expected a boolean-like value (e.g. true/false)."
     )
+
+
+def _send_set_state(
+    proxy: ProxyNetworkProvider,
+    states: list[dict],
+    overwrite: bool,
+    no_generate: bool,
+) -> None:
+    """
+    Send one set-state request.
+
+    :param proxy: proxy network provider with set_state/set_state_overwrite methods
+    :param states: account states to push
+    :param overwrite: if True, use set_state_overwrite
+    :param no_generate: if True, ask the simulator not to generate a block
+    """
+    send = proxy.set_state_overwrite if overwrite else proxy.set_state
+    if no_generate:
+        send(states, no_generate=True)
+    else:
+        send(states)
 
 
 def set_state_with_batching(
@@ -71,6 +119,7 @@ def set_state_with_batching(
     batch_size: int | None = None,
     min_batch_size: int = 50,
     request_delay: float | None = None,
+    generate_final_block: bool = True,
 ) -> None:
     """
     Set account state with batched storage pairs to avoid timeouts.
@@ -80,6 +129,11 @@ def set_state_with_batching(
     The first request sets account metadata (nonce, balance, code, etc.) along
     with the first batch of pairs. Subsequent requests only set additional
     pairs batches using the same address.
+
+    When SET_STATE_NO_GENERATE is enabled, every request but the last passes
+    noGenerate=true: the simulator commits each request's state without
+    generating a block, and the last request generates the one block that
+    makes the whole account visible.
 
     Note: Unlike get_account_storage_with_fallback which can fall back to a
     standard endpoint, this function raises an error if all retries are
@@ -92,6 +146,9 @@ def set_state_with_batching(
     :param batch_size: number of pairs per request (default: SET_STATE_BATCH_SIZE)
     :param min_batch_size: minimum batch size before giving up (must be >= 1)
     :param request_delay: delay between requests in seconds (default: 1/API_RATE_LIMIT)
+    :param generate_final_block: if False and SET_STATE_NO_GENERATE is enabled,
+        the last request skips block generation too (a later request of the
+        caller generates the block)
     :raises ValueError: if account_state missing address or min_batch_size < 1
     :raises RuntimeError: if setting state fails after all retries
     """
@@ -110,15 +167,18 @@ def set_state_with_batching(
     if request_delay is None:
         request_delay = 1.0 / float(Config.get_config().get("API_RATE_LIMIT"))
 
+    skip_blocks = is_set_state_no_generate_enabled()
     pairs = account_state.get("pairs", {})
     address = account_state["address"]
 
     # If no pairs or few pairs, just send as-is
     if len(pairs) <= batch_size:
-        if overwrite:
-            proxy.set_state_overwrite([account_state])
-        else:
-            proxy.set_state([account_state])
+        _send_set_state(
+            proxy,
+            [account_state],
+            overwrite,
+            no_generate=skip_blocks and not generate_final_block,
+        )
         return
 
     # Split pairs into batches
@@ -148,10 +208,14 @@ def set_state_with_batching(
         # Try to send with retry logic
         while current_batch_size >= min_batch_size:
             try:
-                if is_first_request and overwrite:
-                    proxy.set_state_overwrite([state_to_send])
-                else:
-                    proxy.set_state([state_to_send])
+                is_last_request = batch_end == len(pairs_list)
+                _send_set_state(
+                    proxy,
+                    [state_to_send],
+                    is_first_request and overwrite,
+                    no_generate=skip_blocks
+                    and not (generate_final_block and is_last_request),
+                )
 
                 # Success - move to next batch
                 pairs_sent = batch_end
@@ -434,6 +498,7 @@ def _set_state_with_retry(
     overwrite: bool = False,
     max_retries: int = 3,
     base_delay: float = 1.0,
+    no_generate: bool = False,
 ) -> None:
     """
     Call set_state or set_state_overwrite with retry on transient errors.
@@ -443,14 +508,12 @@ def _set_state_with_retry(
     :param overwrite: if True, use set_state_overwrite
     :param max_retries: maximum number of retry attempts
     :param base_delay: base delay in seconds for exponential backoff
+    :param no_generate: if True, ask the simulator not to generate a block
     """
     logger = get_logger(LogGroupEnum.GNL)
     for attempt in range(max_retries + 1):
         try:
-            if overwrite:
-                proxy.set_state_overwrite(states)
-            else:
-                proxy.set_state(states)
+            _send_set_state(proxy, states, overwrite, no_generate)
             return
         except Exception as e:
             if _is_retryable_error(e) and attempt < max_retries:
@@ -486,6 +549,9 @@ def set_states_batched(
     small accounts into batched set_state calls and delegating large accounts
     to set_state_with_batching individually.
 
+    When SET_STATE_NO_GENERATE is enabled, only the last request of the whole
+    push generates a block.
+
     :param proxy: proxy network provider
     :param account_states: list of account state dicts
         (each with 'address', 'pairs', etc.)
@@ -503,6 +569,8 @@ def set_states_batched(
 
     if not account_states:
         return
+
+    skip_blocks = is_set_state_no_generate_enabled()
 
     # Separate large accounts from small ones
     small_accounts: list[tuple[dict, int]] = []
@@ -538,7 +606,13 @@ def set_states_batched(
             remaining_small.append((account_state, est_bytes))
 
     if first_batch:
-        _set_state_with_retry(proxy, first_batch, overwrite=overwrite)
+        is_last_request = not remaining_small and not large_accounts
+        _set_state_with_retry(
+            proxy,
+            first_batch,
+            overwrite=overwrite,
+            no_generate=skip_blocks and not is_last_request,
+        )
         batch_count += 1
         accounts_pushed += len(first_batch)
         progress.update(accounts_pushed, f"/ {total_accounts}")
@@ -549,7 +623,7 @@ def set_states_batched(
 
     for account_state, est_bytes in remaining_small:
         if current_batch_bytes + est_bytes > target_payload_bytes and current_batch:
-            _set_state_with_retry(proxy, current_batch)
+            _set_state_with_retry(proxy, current_batch, no_generate=skip_blocks)
             batch_count += 1
             accounts_pushed += len(current_batch)
             progress.update(accounts_pushed, f"/ {total_accounts}")
@@ -562,7 +636,11 @@ def set_states_batched(
         current_batch_bytes += est_bytes
 
     if current_batch:
-        _set_state_with_retry(proxy, current_batch)
+        _set_state_with_retry(
+            proxy,
+            current_batch,
+            no_generate=skip_blocks and bool(large_accounts),
+        )
         batch_count += 1
         accounts_pushed += len(current_batch)
         progress.update(accounts_pushed, f"/ {total_accounts}")
@@ -572,7 +650,7 @@ def set_states_batched(
         logger.info(
             f"Pushing {len(large_accounts)} large accounts with batched storage pairs"
         )
-        for account_state in large_accounts:
+        for index, account_state in enumerate(large_accounts):
             set_state_with_batching(
                 proxy,
                 account_state,
@@ -580,6 +658,7 @@ def set_states_batched(
                 batch_size=batch_size,
                 min_batch_size=min_batch_size,
                 request_delay=request_delay,
+                generate_final_block=index == len(large_accounts) - 1,
             )
             accounts_pushed += 1
             progress.update(accounts_pushed, f"/ {total_accounts}")
@@ -632,8 +711,19 @@ class MyProxyNetworkProvider(ProxyNetworkProvider):
         url = f"simulator/generate-blocks-until-epoch-reached/{epoch}"
         return self.do_post_generic(url, None)
 
-    def set_state(self, states: list[dict]) -> GenericResponse:
+    def set_state(
+        self, states: list[dict], no_generate: bool = False
+    ) -> GenericResponse:
+        """Set the state of accounts on the chain simulator.
+
+        :param states: account states to set
+        :param no_generate: if True, the simulator commits the state without
+            generating a block: it becomes visible to the API at the next block
+        :return: response from the chain simulator
+        """
         url = "simulator/set-state"
+        if no_generate:
+            url += "?noGenerate=true"
         return self.do_post_generic(url, states)
 
     def set_address_state(self, address: str, keys: dict[str, str]) -> GenericResponse:
@@ -646,8 +736,19 @@ class MyProxyNetworkProvider(ProxyNetworkProvider):
         url = f"simulator/address/{address}/set-state"
         return self.do_post_generic(url, keys)
 
-    def set_state_overwrite(self, states: list[dict]) -> GenericResponse:
+    def set_state_overwrite(
+        self, states: list[dict], no_generate: bool = False
+    ) -> GenericResponse:
+        """Replace the state of accounts on the chain simulator.
+
+        :param states: account states to set
+        :param no_generate: if True, the simulator commits the state without
+            generating a block: it becomes visible to the API at the next block
+        :return: response from the chain simulator
+        """
         url = "simulator/set-state-overwrite"
+        if no_generate:
+            url += "?noGenerate=true"
         return self.do_post_generic(url, states)
 
     def iterate_keys(
