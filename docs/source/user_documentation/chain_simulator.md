@@ -64,3 +64,25 @@ You can also toggle this option mid-scene with the
 [Set Config step](set_config_step_target), for example to run fast
 MxOps-driven setup steps and then switch to `AUTO_GENERATE_BLOCKS=false` so the
 rest of the scene relies on the simulator's own block production.
+
+## Account cloning
+
+`AccountClone` and `AccountBatchClone` fetch storage from the source network,
+then push it to the chain simulator through `set-state` calls. Two options size
+these requests separately:
+
+```ini
+[CHAIN_SIMULATOR]
+STORAGE_ITERATION_BATCH_SIZE=5000
+SET_STATE_BATCH_SIZE=5000
+```
+
+- `STORAGE_ITERATION_BATCH_SIZE`: keys per `iterate-keys` request when fetching
+  the storage of a large account from the source network. Keep it moderate:
+  public gateways reject large requests (the mainnet gateway answers HTTP 500 to
+  50,000 keys).
+- `SET_STATE_BATCH_SIZE`: storage pairs per `set-state` request when pushing a
+  large account to the chain simulator. The simulator handles much larger
+  requests than a gateway (50,000 pairs in about 2 s), and fewer requests make
+  large clones faster. Keep it at 50 or more: a push whose batch shrinks below
+  50 pairs after timeouts gives up.

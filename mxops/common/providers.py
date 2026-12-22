@@ -89,7 +89,7 @@ def set_state_with_batching(
     :param account_state: account state dict containing address, balance,
         nonce, code, pairs, etc.
     :param overwrite: if True, use set_state_overwrite; otherwise use set_state
-    :param batch_size: number of pairs per request (default from config)
+    :param batch_size: number of pairs per request (default: SET_STATE_BATCH_SIZE)
     :param min_batch_size: minimum batch size before giving up (must be >= 1)
     :param request_delay: delay between requests in seconds (default: 1/API_RATE_LIMIT)
     :raises ValueError: if account_state missing address or min_batch_size < 1
@@ -105,7 +105,7 @@ def set_state_with_batching(
         raise ValueError("account_state must contain 'address' key")
 
     if batch_size is None:
-        batch_size = int(Config.get_config().get("STORAGE_ITERATION_BATCH_SIZE"))
+        batch_size = int(Config.get_config().get("SET_STATE_BATCH_SIZE"))
 
     if request_delay is None:
         request_delay = 1.0 / float(Config.get_config().get("API_RATE_LIMIT"))
@@ -490,7 +490,8 @@ def set_states_batched(
     :param account_states: list of account state dicts
         (each with 'address', 'pairs', etc.)
     :param overwrite: if True, use set_state_overwrite for the first call
-    :param batch_size: pairs batch size for large accounts (default from config)
+    :param batch_size: pairs batch size for large accounts
+        (default: SET_STATE_BATCH_SIZE)
     :param min_batch_size: minimum batch size for large accounts
     :param request_delay: delay between requests (default: 1/API_RATE_LIMIT)
     :param target_payload_bytes: target max payload size per set_state call

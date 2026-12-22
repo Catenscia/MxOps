@@ -415,7 +415,7 @@ class TestSetStateWithBatching:
         with patch("mxops.common.providers.Config") as mock:
             config_instance = MagicMock()
             config_instance.get.side_effect = lambda key: {
-                "STORAGE_ITERATION_BATCH_SIZE": "100",
+                "SET_STATE_BATCH_SIZE": "100",
                 "API_RATE_LIMIT": "100",
             }.get(key)
             mock.get_config.return_value = config_instance
@@ -786,6 +786,28 @@ class TestSetStateWithBatching:
         assert len(all_unique_pairs) == 200, \
             f"Expected 200 unique pairs, got {len(all_unique_pairs)}"
 
+    def test_default_batch_size_from_set_state_batch_size(self, mock_proxy):
+        """Pushes are sized by SET_STATE_BATCH_SIZE, not by the fetch setting."""
+        with patch("mxops.common.providers.Config") as mock:
+            config_instance = MagicMock()
+            config_instance.get.side_effect = lambda key: {
+                "STORAGE_ITERATION_BATCH_SIZE": "10",
+                "SET_STATE_BATCH_SIZE": "200",
+                "API_RATE_LIMIT": "100",
+            }.get(key)
+            mock.get_config.return_value = config_instance
+            pairs = {f"key{i:04d}".encode().hex(): "00" for i in range(250)}
+            account_state = {"address": "erd1abc...", "pairs": pairs}
+
+            set_state_with_batching(
+                mock_proxy, account_state, overwrite=True, request_delay=0
+            )
+
+        overwrite_state = mock_proxy.set_state_overwrite.call_args[0][0][0]
+        assert len(overwrite_state["pairs"]) == 200
+        assert mock_proxy.set_state.call_count == 1
+        assert len(mock_proxy.set_state.call_args[0][0][0]["pairs"]) == 50
+
     def test_raises_on_invalid_min_batch_size(self, mock_proxy, mock_config):
         """Test that ValueError is raised when min_batch_size < 1."""
         account_state = {
@@ -1112,7 +1134,7 @@ class TestSetStateWithBatchingBatchIncrease:
         with patch("mxops.common.providers.Config") as mock:
             config_instance = MagicMock()
             config_instance.get.side_effect = lambda key: {
-                "STORAGE_ITERATION_BATCH_SIZE": "100",
+                "SET_STATE_BATCH_SIZE": "100",
                 "API_RATE_LIMIT": "100",
             }.get(key)
             mock.get_config.return_value = config_instance
