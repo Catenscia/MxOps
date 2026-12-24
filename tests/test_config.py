@@ -123,3 +123,13 @@ def test_get_config_with_custom_config_does_not_recurse(tmp_path):
         assert config.get("DATA_PATH") == "./deployment/data"
     finally:
         Config._Config__instance = saved_instance
+
+
+def test_chain_simulator_push_and_fetch_batch_sizes_are_separate():
+    """
+    The chain simulator sizes set-state pushes and storage fetches with two
+    options, both defaulting to 5000
+    """
+    config = _Config(NetworkEnum.CHAIN_SIMULATOR, None)
+    assert config.get("SET_STATE_BATCH_SIZE") == "5000"
+    assert config.get("STORAGE_ITERATION_BATCH_SIZE") == "5000"
